@@ -90,7 +90,7 @@ input{width:100%;font:700 22px ui-monospace,Menlo,monospace;letter-spacing:.2em;
   <h2 style="margin-top:18px">Phones, left to right</h2>
   <p class="small">Lay them side by side in this order, same way up. Tap a phone to make it beep and flash.</p>
   <div class="chips" id="chips"></div>
-  <div class="seg" id="seg"><button data-m="pong" class="on">Pong</button><button data-m="potato">Hot potato</button></div>
+  <div class="seg" id="seg"><button data-m="pong" class="on">Pong</button><button data-m="potato">Hot potato</button><button data-m="pins">Pins</button></div>
   <p class="small" id="modeInfo"></p>
   <div class="sticky"><button class="btn primary" id="bStart">Start</button></div>
 </section>
@@ -2507,21 +2507,28 @@ var qrcode = function() {
       nping++;
       timer = setTimeout(pingLoop, nping < 16 ? 220 : 3000);
     }
-    peer.on('error', function (e) { cb.onError && cb.onError(e); });
+    var stage = 'signal', done = false;
+    function stg(k, t) { stage = k; cb.onStage && cb.onStage(k, t); }
+    function fail(e) { if (done) return; done = true; clearTimeout(giveUp); try { peer.destroy(); } catch (x) {} e.stage = stage; cb.onError && cb.onError(e); }
+    var giveUp = setTimeout(function () { fail({ type: 'timeout' }); }, 16000);
+    stg('signal', 'Reaching the matchmaking server...');
+    peer.on('error', function (e) { fail(e); });
+    peer.on('disconnected', function () { if (stage === 'signal') stg('signal', 'Matchmaking server dropped, retrying...'); });
     peer.on('open', function (myId) {
+      stg('link', 'Found the server. Opening a link to the table...');
       conn = peer.connect('volley-' + code, CONN);
-      conn.on('open', function () { cb.onOpen && cb.onOpen(myId); pingLoop(); });
+      conn.on('open', function () { done = true; clearTimeout(giveUp); stg('up', 'Connected'); cb.onOpen && cb.onOpen(myId); pingLoop(); });
       conn.on('data', function (m) {
         if (m && m.type === 'pong') { sample(m.c, m.h); return; }
         cb.onMsg(m);
       });
-      conn.on('close', function () { clearTimeout(timer); cb.onClose && cb.onClose(); });
-      conn.on('error', function () {});
+      conn.on('close', function () { clearTimeout(timer); if (done) cb.onClose && cb.onClose(); else fail({ type: 'closed' }); });
+      conn.on('error', function (e) { fail({ type: 'conn', err: e }); });
     });
     return {
       peer: peer, clock: clock,
       send: function (m) { if (conn && conn.open) conn.send(m); },
-      close: function () { clearTimeout(timer); try { peer.destroy(); } catch (e) {} }
+      close: function () { done = true; clearTimeout(giveUp); clearTimeout(timer); try { peer.destroy(); } catch (e) {} }
     };
   }
 
@@ -2655,6 +2662,14 @@ var qrcode = function() {
     lose: function () {
       [7, 5, 3, 0].forEach(function (d, i) { tone({ f: note(d, 130), type: 'sawtooth', dur: 0.5, gain: 0.12, at: i * 0.16 }); });
     },
+    knock: function (x) {
+      var s = share(x);
+      noise({ fc: 1300 + Math.random() * 900, q: 2.5, dur: 0.09, gain: 0.5 * s });
+      tone({ f: 280 + Math.random() * 200, f2: 150, type: 'triangle', dur: 0.13, gain: 0.32 * s });
+      tone({ f: 900 + Math.random() * 600, dur: 0.05, type: 'square', gain: 0.06 * s });
+    },
+    clack: function (x) { var s = share(x); tone({ f: 1500, f2: 900, type: 'square', dur: 0.05, gain: 0.1 * s }); noise({ fc: 3200, q: 3, dur: 0.03, gain: 0.2 * s }); },
+    bonk: function (x) { var s = share(x); tone({ f: 150, f2: 95, dur: 0.1, gain: 0.25 * s }); },
     ident: function () { tone({ f: 880, dur: 0.18, gain: 0.2 }); tone({ f: 1320, dur: 0.18, gain: 0.14, at: 0.12 }); },
     hum: function (x, y, gain) { // continuous voice that follows the ball; pitch = height
       if (!ctx) return;
@@ -2709,10 +2724,19 @@ var qrcode = function() {
     return { x: b.x0 + b.vx * dt, y: R + (m < L ? m : P - m), n: Math.floor(u / L), vy: (m < L ? 1 : -1) * b.vy };
   }
 
+  // Generic body path with linear drag k (no wall folding: walls are host events). Used by the Pins game.
+  function pathAt(b, t) {
+    var dt = Math.max(0, (t - b.t0) / 1000), k = b.k || 0;
+    var f = k ? (1 - Math.exp(-k * dt)) / k : dt, d = k ? Math.exp(-k * dt) : 1;
+    return { x: b.x0 + b.vx * f, y: b.y0 + b.vy * f, vx: b.vx * d, vy: b.vy * d };
+  }
+  var PIN_R = 27, BALL_K = 0.45, PIN_K = 3.4, KNOCK = 230, KNOCK_CHAIN = 420, LAUNCH_Y = 860, CLUSTER_Y = 400, NPINS = 7;
+
   /* ------------------------------------------------------------------ HOST */
   function Host(emit, emitExcept) {
-    var st = { phase: 'lobby', mode: 'pong', players: [], scores: {}, server: null, fuseAt: 0, fuseLen: 1, msg: '', result: null, round: 0 };
+    var st = { phase: 'lobby', mode: 'pong', players: [], scores: {}, standing: {}, server: null, fuseAt: 0, fuseLen: 1, msg: '', result: null, round: 0 };
     var pads = {}, ball = null, G = geom([]), colN = 0, rally = 0, timer = null, boomTimer = null;
+    var bodies = {}, bodyN = 0, lastThrow = {};
     function now() { return performance.now(); }
     function pub() { emit({ type: 'state', s: st }); }
     function regeom() { G = geom(st.players); }
@@ -2738,6 +2762,7 @@ var qrcode = function() {
     function setMode(m) { if (st.phase === 'lobby') { st.mode = m; pub(); } }
     function toLobby(msg) {
       st.phase = 'lobby'; st.msg = msg || ''; st.result = null; ball = null; clearTimeout(boomTimer);
+      bodies = {}; emit({ type: 'bodies', list: [] });
       emit({ type: 'ball', mode: 'none' }); pub();
     }
     function emitBall() {
@@ -2747,11 +2772,13 @@ var qrcode = function() {
 
     function start() {
       var n = st.players.length;
-      if (st.mode === 'pong' && n < 2) return false;
+      if ((st.mode === 'pong' || st.mode === 'pins') && n < 2) return false;
       if (n < 1) return false;
-      regeom(); st.scores = {}; st.result = null; st.round++; rally = 0;
+      regeom(); st.scores = {}; st.standing = {}; st.result = null; st.round++; rally = 0;
+      bodies = {}; emit({ type: 'bodies', list: [] }); emit({ type: 'ball', mode: 'none' });
       st.players.forEach(function (p) { st.scores[p.id] = 0; pads[p.id] = 500; });
       if (st.mode === 'pong') { st.phase = 'serve'; st.server = st.players[0].id; st.msg = ''; hold(st.server); }
+      else if (st.mode === 'pins') startPins();
       else { spawnPotato(st.players[Math.floor(Math.random() * n)].id); }
       pub();
       if (!timer) timer = setInterval(step, 8);
@@ -2788,6 +2815,7 @@ var qrcode = function() {
     }
 
     function step() {
+      if (st.mode === 'pins') { if (st.phase === 'play') stepPins(); return; }
       if (st.phase !== 'play') return;
       var t = now();
       if (st.mode === 'potato' && t >= st.fuseAt) { boom(); return; }
@@ -2885,7 +2913,7 @@ var qrcode = function() {
             emitExcept({ type: 'ball', mode: 'held', holder: id, x: m.x, y: m.y }, id);
           }
           break;
-        case 'throw': doThrow(id, m); break;
+        case 'throw': if (st.mode === 'pins') pinThrow(id, m); else doThrow(id, m); break;
       }
     }
     function doThrow(id, m) {
@@ -2907,6 +2935,114 @@ var qrcode = function() {
         emit({ type: 'fx', k: 'throw', x: ball.x0, y: ball.y0, id: id });
       }
     }
+
+    /* ---- PINS: balls and pins are bodies; each has a drag path from its last event ---- */
+    function plain(b) { return { id: b.id, kind: b.kind, owner: b.owner, t0: b.t0, x0: b.x0, y0: b.y0, vx: b.vx, vy: b.vy, k: b.k, r: b.r, dn: b.dn ? 1 : 0 }; }
+    function pubBody(b) { emit({ type: 'body', b: plain(b) }); }
+    function newBody(kind, owner, x, y, vx, vy) {
+      var ball = kind === 'ball';
+      var b = { id: (ball ? 'b' : 'p') + (bodyN++), kind: kind, owner: owner, credit: owner, t0: now(), x0: x, y0: y, vx: vx, vy: vy,
+        k: ball ? BALL_K : PIN_K, r: ball ? R : PIN_R, m: 2, dn: false };
+      bodies[b.id] = b; return b;
+    }
+    function startPins() {
+      bodies = {}; bodyN = 0; lastThrow = {};
+      G.segs.forEach(function (s) {
+        st.standing[s.id] = NPINS;
+        for (var i = 0; i < NPINS; i++) { // hex cluster: centre pin plus a ring of six
+          var a = (i - 1) * Math.PI / 3, ox = i ? Math.cos(a) * 84 : 0, oy = i ? Math.sin(a) * 84 : 0;
+          newBody('pin', s.id, s.cx + ox, CLUSTER_Y + oy, 0, 0);
+        }
+      });
+      st.phase = 'play'; st.msg = '';
+      emit({ type: 'bodies', list: Object.keys(bodies).map(function (id) { return plain(bodies[id]); }) });
+    }
+    function pinThrow(id, m) {
+      if (st.phase !== 'play') return;
+      var t = now();
+      if (t - (lastThrow[id] || 0) < 800) return;
+      var live = 0; for (var k in bodies) if (bodies[k].kind === 'ball' && bodies[k].owner === id) live++;
+      if (live >= 3) return;
+      var vx = m.vx || 0, vy = m.vy || 0, sp = Math.hypot(vx, vy);
+      if (sp < 250) return;
+      var cap = clamp(sp, 450, 1600); vx *= cap / sp; vy *= cap / sp;
+      lastThrow[id] = t;
+      var b = newBody('ball', id, clamp(m.x == null ? 0 : m.x, R, G.total - R), clamp(m.y == null ? LAUNCH_Y : m.y, R, H - R), vx, vy);
+      pubBody(b); emit({ type: 'fx', k: 'launch', x: b.x0, y: b.y0, id: id });
+    }
+    function rebase(b, t, x, y, vx, vy) { b.t0 = t; b.x0 = x; b.y0 = y; b.vx = vx; b.vy = vy; }
+    function outside(b, q) { return q.x < b.r || q.x > G.total - b.r || q.y < b.r || q.y > H - b.r; }
+    function stepPins() {
+      var t = now(), p, i, j;
+      Object.keys(bodies).forEach(function (id) { // walls and stopping
+        var b = bodies[id];
+        if (!b || (b.vx === 0 && b.vy === 0)) return;
+        p = pathAt(b, t);
+        if (outside(b, p)) {
+          var lo = b.t0, hi = t;
+          for (var it = 0; it < 14; it++) { var mid = (lo + hi) / 2; if (outside(b, pathAt(b, mid))) hi = mid; else lo = mid; }
+          var q = pathAt(b, hi), vx = q.vx, vy = q.vy, ew = b.kind === 'ball' ? 0.9 : 0.5;
+          if ((q.x < b.r + 1 && vx < 0) || (q.x > G.total - b.r - 1 && vx > 0)) vx = -vx * ew;
+          if ((q.y < b.r + 1 && vy < 0) || (q.y > H - b.r - 1 && vy > 0)) vy = -vy * ew;
+          var x = clamp(q.x, b.r, G.total - b.r), y = clamp(q.y, b.r, H - b.r);
+          rebase(b, hi, x, y, vx, vy); pubBody(b);
+          if (b.kind === 'ball' && Math.hypot(q.vx, q.vy) > 250) emit({ type: 'fx', k: 'bonk', x: x, y: y });
+          p = pathAt(b, t);
+        }
+        var spd = Math.hypot(p.vx, p.vy);
+        if (b.kind === 'ball' && spd < 45) { delete bodies[id]; emit({ type: 'gone', id: id }); }
+        else if (b.kind === 'pin' && spd < 10) { rebase(b, t, p.x, p.y, 0, 0); pubBody(b); }
+      });
+      var list = Object.keys(bodies).map(function (id) { return bodies[id]; }), pos = {};
+      list.forEach(function (b) { pos[b.id] = pathAt(b, t); });
+      for (i = 0; i < list.length; i++) for (j = i + 1; j < list.length; j++) {
+        var a = list[i], c = list[j];
+        if (!bodies[a.id] || !bodies[c.id]) continue;
+        var sa = a.kind === 'pin' && !a.dn, sc = c.kind === 'pin' && !c.dn;
+        if (sa && sc) continue;
+        if (sc || sa) { // a mover meets a standing pin: balls and fallen pins both count
+          if (sa) { var tmp = a; a = c; c = tmp; }
+        } else if (!(a.kind === 'ball' && c.kind === 'ball')) continue; // fallen pins pass balls and each other
+        var pa = pos[a.id], pc = pos[c.id], dx = pc.x - pa.x, dy = pc.y - pa.y, d = Math.hypot(dx, dy), rr = a.r + c.r;
+        if (d >= rr || d === 0) continue;
+        var nx = dx / d, ny = dy / d, rv = (pa.vx - pc.vx) * nx + (pa.vy - pc.vy) * ny;
+        if (rv <= 0) continue;
+        var over = rr - d;
+        if (a.kind === 'ball' && c.kind === 'ball') { // equal masses, nearly elastic
+          var e = 0.92, jj = (1 + e) * rv / 2;
+          rebase(a, t, pa.x - nx * over / 2, pa.y - ny * over / 2, pa.vx - jj * nx, pa.vy - jj * ny);
+          rebase(c, t, pc.x + nx * over / 2, pc.y + ny * over / 2, pc.vx + jj * nx, pc.vy + jj * ny);
+          pubBody(a); pubBody(c);
+          if (rv > 150) emit({ type: 'fx', k: 'clack', x: (pa.x + pc.x) / 2, y: (pa.y + pc.y) / 2 });
+        } else if (rv >= (a.kind === 'ball' ? KNOCK : KNOCK_CHAIN)) { // knocked down (a fallen pin needs more speed to chain)
+          var ee = 0.35, j2 = (1 + ee) * rv / (1 / a.m + 1 / c.m);
+          rebase(a, t, pa.x - nx * over * c.m / (a.m + c.m), pa.y - ny * over * c.m / (a.m + c.m), pa.vx - j2 / a.m * nx, pa.vy - j2 / a.m * ny);
+          rebase(c, t, pc.x + nx * over * a.m / (a.m + c.m), pc.y + ny * over * a.m / (a.m + c.m), pc.vx + j2 / c.m * nx, pc.vy + j2 / c.m * ny);
+          c.dn = true; c.credit = a.credit;
+          pubBody(a); pubBody(c);
+          knocked(c, a.credit);
+        } else { // soft touch: the ball bounces off an immovable pin
+          rebase(a, t, pa.x - nx * over, pa.y - ny * over, pa.vx - 1.4 * rv * nx, pa.vy - 1.4 * rv * ny);
+          pubBody(a);
+        }
+        pos[a.id] = pathAt(a, t); pos[c.id] = pathAt(c, t);
+        if (st.phase !== 'play') return;
+      }
+    }
+    function knocked(pin, by) {
+      var po = pin.owner, p = pathAt(pin, pin.t0);
+      st.standing[po] = Math.max(0, (st.standing[po] || 0) - 1);
+      if (by !== po) st.scores[by] = (st.scores[by] || 0) + 1;
+      emit({ type: 'fx', k: 'knock', x: p.x, y: p.y, id: by, po: po });
+      if (st.standing[po] === 0) emit({ type: 'fx', k: 'out', x: p.x, y: p.y, id: po });
+      var alive = st.players.filter(function (q) { return st.standing[q.id] > 0; });
+      if (alive.length <= 1) {
+        var w = alive[0];
+        if (!w) w = st.players.slice().sort(function (u, v) { return (st.scores[v.id] || 0) - (st.scores[u.id] || 0); })[0];
+        st.phase = 'over'; st.result = { kind: 'win', id: w.id };
+      }
+      pub();
+    }
     function stop() { clearInterval(timer); timer = null; clearTimeout(boomTimer); }
     return { st: st, addPlayer: addPlayer, removePlayer: removePlayer, move: move, setMode: setMode, start: start,
       toLobby: toLobby, onMsg: onMsg, stop: stop, pub: pub, get ball() { return ball; }, get pads() { return pads; } };
@@ -2920,6 +3056,7 @@ var qrcode = function() {
     var dpr = 1, myPad = 500, lastPadSend = 0, lastDragSend = 0, tickAt = 0, humAt = 0;
     var bx = 0, by = 500, lastSeg = null, phaseAt = 0;
     var ptr = null, samples = [], rel = null;
+    var bodies = {}, segOf = {}, reloadAt = 0, pinHold = null;
     var stats = { frames: 0, events: 0 };
 
     function me() { return o.me(); }
@@ -2948,7 +3085,8 @@ var qrcode = function() {
         var prev = S.phase;
         S = m.s; G = geom(S.players);
         Snd.setLayout(G.segs, me(), G.total);
-        if (S.phase !== prev) { phaseAt = performance.now(); hist.length = 0; tickAt = 0; if (S.phase === 'serve' || S.phase === 'play') myPad = 500; }
+        if (S.phase === 'lobby') { bodies = {}; segOf = {}; pinHold = null; }
+        if (S.phase !== prev) { phaseAt = performance.now(); hist.length = 0; tickAt = 0; reloadAt = 0; if (S.phase === 'serve' || S.phase === 'play') myPad = 500; }
         o.onState && o.onState(S, prev);
       } else if (m.type === 'ball') {
         if (m.mode === 'free') {
@@ -2964,7 +3102,10 @@ var qrcode = function() {
             o.send({ type: 'throw', x: m.x, y: m.y, vx: rel.vx, vy: rel.vy }); rel = null;
           }
         } else ball = null;
-      } else if (m.type === 'fx') fx(m);
+      } else if (m.type === 'bodies') { bodies = {}; segOf = {}; m.list.forEach(function (b) { bodies[b.id] = b; }); }
+      else if (m.type === 'body') bodies[m.b.id] = m.b;
+      else if (m.type === 'gone') { delete bodies[m.id]; delete segOf[m.id]; }
+      else if (m.type === 'fx') fx(m);
       else if (m.type === 'ident' && m.id === me()) { Snd.ident(); o.onIdent && o.onIdent(col(me())); }
     }
 
@@ -2979,6 +3120,16 @@ var qrcode = function() {
         waves.push({ x: m.x, y: m.y, t: performance.now(), col: cl, sp: 1500 });
         if (m.id === me() && navigator.vibrate) navigator.vibrate([20, 40, 20]);
       } else if (m.k === 'serve') { Snd.serve(m.x); }
+      else if (m.k === 'launch') { Snd.throwIt(m.x); if (m.id === me()) reloadAt = o.now() + 1000; }
+      else if (m.k === 'knock') { Snd.knock(m.x); burst(m.x, m.y, 14, col(m.po), 520); if (m.id === me() && navigator.vibrate) navigator.vibrate(18); }
+      else if (m.k === 'clack') { Snd.clack(m.x); burst(m.x, m.y, 5, '#ffffff', 260); }
+      else if (m.k === 'out') {
+        Snd.boom(m.x); burst(m.x, m.y, 60, col(m.id), 800);
+        waves.push({ x: m.x, y: m.y, t: performance.now(), col: col(m.id), sp: 1500 });
+        if (m.id === me() && navigator.vibrate) navigator.vibrate([40, 30, 120]);
+      }
+      else if (m.k === 'kick') { Snd.seam(m.x); Snd.hit(m.x, false, 0); burst(m.x, m.y, 12, cl, 420); if (m.id === me() && navigator.vibrate) navigator.vibrate(10); }
+      else if (m.k === 'bonk') { Snd.bonk(m.x); burst(m.x, m.y, 3, '#ffffff', 180); }
       else if (m.k === 'grab') { Snd.grab(m.x); burst(m.x, m.y, 8, cl, 260); if (m.id === me() && navigator.vibrate) navigator.vibrate(15); }
       else if (m.k === 'throw') { Snd.throwIt(m.x); }
       else if (m.k === 'boom') {
@@ -3011,11 +3162,16 @@ var qrcode = function() {
       try { cv.setPointerCapture(e.pointerId); } catch (x) {}
       var w = world(e); samples = [{ t: performance.now(), x: w.x, y: w.y }]; rel = null;
       if (S.phase === 'play' && S.mode === 'potato') o.send({ type: 'grab', x: w.x, y: w.y });
+      if (S.phase === 'play' && S.mode === 'pins') {
+        var sg0 = mySeg();
+        if (sg0 && o.now() >= reloadAt && Math.hypot(w.x - sg0.cx, w.y - LAUNCH_Y) < 260) pinHold = { x: w.x, y: w.y };
+      }
     });
     cv.addEventListener('pointermove', function (e) {
       if (!ptr || e.pointerId !== ptr.id) return;
       var w = world(e), t = performance.now();
       samples.push({ t: t, x: w.x, y: w.y }); if (samples.length > 24) samples.shift();
+      if (pinHold) { pinHold.x = w.x; pinHold.y = w.y; }
       if (S.phase === 'play' && S.mode === 'pong') {
         var k = cv.clientHeight / H;
         myPad = clamp(myPad + (e.clientY - ptr.y) / k * 1.15, PADH / 2, H - PADH / 2);
@@ -3029,6 +3185,11 @@ var qrcode = function() {
     function up(e) {
       if (!ptr || e.pointerId !== ptr.id) return;
       var v = velocity(), w = world(e); ptr = null;
+      if (pinHold) {
+        pinHold = null;
+        if (Math.hypot(v.vx, v.vy) > 250) { o.send({ type: 'throw', x: clamp(w.x, R, G.total - R), y: clamp(w.y, R, H - R), vx: v.vx, vy: v.vy }); reloadAt = o.now() + 1000; }
+        return;
+      }
       if (iAmServer()) {
         if (Math.hypot(v.vx, v.vy) > 250) o.send({ type: 'throw', vx: v.vx, vy: v.vy });
       } else if (S.phase === 'play' && S.mode === 'potato') {
@@ -3118,6 +3279,8 @@ var qrcode = function() {
         c.shadowBlur = 0;
       }
 
+      if (S.mode === 'pins' && (S.phase === 'play' || S.phase === 'over')) drawPins(seg, s, ox, t, X, inView);
+
       // trail + ball
       if (cur) {
         var hc = potatoColor(heat), trailCol = pong ? '#ffffff' : hc;
@@ -3161,6 +3324,53 @@ var qrcode = function() {
       hud(seg, s);
     }
 
+    function drawPins(seg, s, ox, t, X, inView) {
+      var mc = col(me()), ids = Object.keys(bodies);
+      var ready = t >= reloadAt, lx = X(seg.cx), ly = LAUNCH_Y * s;
+      var hx = pinHold ? X(pinHold.x) : lx, hy = pinHold ? pinHold.y * s : ly, rad = R * s;
+      c.strokeStyle = mc; c.lineWidth = 2 * dpr; c.globalAlpha = 0.25; c.setLineDash([4 * dpr, 8 * dpr]);
+      c.beginPath(); c.arc(lx, ly, rad * 1.7, 0, 6.283); c.stroke(); c.setLineDash([]); c.globalAlpha = 1;
+      if (ready || pinHold) {
+        var pu = pinHold ? 1.15 : 1 + 0.06 * Math.sin(performance.now() / 260);
+        var gl = c.createRadialGradient(hx, hy, rad * 0.4, hx, hy, rad * 2.8);
+        gl.addColorStop(0, hexA(mc, 0.5)); gl.addColorStop(1, hexA(mc, 0));
+        c.fillStyle = gl; c.beginPath(); c.arc(hx, hy, rad * 2.8, 0, 6.283); c.fill();
+        c.fillStyle = mc; c.beginPath(); c.arc(hx, hy, rad * pu, 0, 6.283); c.fill();
+        c.fillStyle = 'rgba(255,255,255,0.55)'; c.beginPath(); c.arc(hx - rad * 0.3, hy - rad * 0.3, rad * 0.28, 0, 6.283); c.fill();
+      } else {
+        var fr = clamp(1 - (reloadAt - t) / 1000, 0, 1);
+        c.strokeStyle = mc; c.lineWidth = 4 * dpr; c.globalAlpha = 0.6;
+        c.beginPath(); c.arc(lx, ly, rad * 1.2, -1.5708, -1.5708 + 6.283 * fr); c.stroke(); c.globalAlpha = 1;
+      }
+      ids.forEach(function (id) {
+        var b = bodies[id], p = pathAt(b, t), cl = col(b.owner);
+        if (b.kind === 'ball') {
+          var sg = segAt(G, p.x);
+          if (sg) { if (segOf[id] && segOf[id] !== sg.id) Snd.seam(p.x); segOf[id] = sg.id; }
+        }
+        if (!inView(p.x, b.r * 3)) return;
+        var bx = X(p.x), by = p.y * s, r = b.r * s;
+        if (b.kind === 'ball') {
+          var g2 = c.createRadialGradient(bx, by, r * 0.4, bx, by, r * 2.6);
+          g2.addColorStop(0, hexA(cl, 0.4)); g2.addColorStop(1, hexA(cl, 0));
+          c.fillStyle = g2; c.beginPath(); c.arc(bx, by, r * 2.6, 0, 6.283); c.fill();
+          c.fillStyle = cl; c.beginPath(); c.arc(bx, by, r, 0, 6.283); c.fill();
+          c.fillStyle = 'rgba(255,255,255,0.5)'; c.beginPath(); c.arc(bx - r * 0.3, by - r * 0.3, r * 0.26, 0, 6.283); c.fill();
+        } else if (!b.dn) {
+          c.fillStyle = '#f4f6fa'; c.beginPath(); c.arc(bx, by, r, 0, 6.283); c.fill();
+          c.strokeStyle = cl; c.lineWidth = r * 0.34; c.beginPath(); c.arc(bx, by, r * 0.72, 0, 6.283); c.stroke();
+          c.fillStyle = cl; c.beginPath(); c.arc(bx, by, r * 0.22, 0, 6.283); c.fill();
+        } else {
+          c.globalAlpha = 0.4; c.strokeStyle = cl; c.lineWidth = 3 * dpr; c.beginPath(); c.arc(bx, by, r * 0.8, 0, 6.283); c.stroke();
+          c.globalAlpha = 0.14; c.fillStyle = cl; c.fill(); c.globalAlpha = 1;
+        }
+      });
+      if (S.standing && S.standing[me()] === 0) {
+        c.globalAlpha = 0.5; c.fillStyle = '#fff'; c.textAlign = 'center'; c.font = '700 ' + 34 * dpr + 'px system-ui,sans-serif';
+        c.fillText('OUT', cv.width / 2, CLUSTER_Y * s); c.globalAlpha = 1;
+      }
+    }
+
     function hud(seg, s) {
       var W = cv.width, Hh = cv.height, pong = S.mode === 'pong', n = S.players.length;
       // slot badge (bottom left) and scoreboard (top centre)
@@ -3170,7 +3380,15 @@ var qrcode = function() {
       c.fillText(String(seg.i + 1), 36 * dpr, Hh - 24 * dpr); c.globalAlpha = 1;
       if (S.phase === 'over') return;
       var gap = 26 * dpr, total = n * gap, x0 = W / 2 - total / 2 + gap / 2, y = 26 * dpr;
-      var shown = pong ? S.players.filter(function (p, i) { return i === 0 || i === n - 1; }) : S.players;
+      if (S.mode === 'pins') { // one row of pips per player: standing pins
+        S.players.forEach(function (p, i) {
+          var cl = COLS[p.col % COLS.length], ys = (16 + i * 16) * dpr, left = S.standing && S.standing[p.id] != null ? S.standing[p.id] : 7;
+          c.globalAlpha = p.id === me() ? 1 : 0.75;
+          for (var k = 0; k < 7; k++) { c.fillStyle = k < left ? cl : 'rgba(255,255,255,0.16)'; c.beginPath(); c.arc(W / 2 + (k - 3) * 11 * dpr, ys, 3.6 * dpr, 0, 6.283); c.fill(); }
+        });
+        c.globalAlpha = 1;
+      }
+      var shown = pong ? S.players.filter(function (p, i) { return i === 0 || i === n - 1; }) : (S.mode === 'pins' ? [] : S.players);
       total = shown.length * gap; x0 = W / 2 - total / 2 + gap / 2;
       shown.forEach(function (p, i) {
         var cx = x0 + i * gap, cl = COLS[p.col % COLS.length], sc = S.scores[p.id] || 0;
@@ -3199,6 +3417,9 @@ var qrcode = function() {
       } else if (S.mode === 'potato' && S.phase === 'play' && performance.now() - phaseAt < 7000 && S.round <= 1 + 0) {
         c.globalAlpha = 0.6 * pulse + 0.2; c.font = '500 ' + 16 * dpr + 'px system-ui,sans-serif';
         c.fillText('catch it, flick it away', W / 2, Hh * 0.9); c.globalAlpha = 1;
+      } else if (S.mode === 'pins' && S.phase === 'play' && performance.now() - phaseAt < 8000 && S.round <= 1) {
+        c.globalAlpha = 0.6 * pulse + 0.2; c.font = '500 ' + 16 * dpr + 'px system-ui,sans-serif';
+        c.fillText('flick your ball at their pins', W / 2, Hh * 0.95); c.globalAlpha = 1;
       } else if (S.phase === 'boom') {
         c.globalAlpha = 0.9; c.fillText('BOOM', W / 2, Hh * 0.5); c.globalAlpha = 1;
       }
@@ -3215,11 +3436,11 @@ var qrcode = function() {
     function rr(x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
 
     resize(); requestAnimationFrame(frame);
-    return { onMsg: onMsg, resize: resize, get S() { return S; }, get ball() { return ball; }, get G() { return G; }, stats: stats,
+    return { onMsg: onMsg, resize: resize, get S() { return S; }, get bodies() { return bodies; }, get ball() { return ball; }, get G() { return G; }, stats: stats,
       ballNow: function () { return ball && ball.mode === 'free' ? ballAt(ball, o.now()) : ball; } };
   }
 
-  window.Volley = { Host: Host, Client: Client, geom: geom, ballAt: ballAt, COLS: COLS, NAMES: NAMES, H: H, WIN_PONG: WIN_PONG, WIN_POTATO: WIN_POTATO };
+  window.Volley = { pathAt: pathAt, Host: Host, Client: Client, geom: geom, ballAt: ballAt, COLS: COLS, NAMES: NAMES, H: H, WIN_PONG: WIN_PONG, WIN_POTATO: WIN_POTATO };
 })();
 
 </script>
@@ -3294,11 +3515,12 @@ var qrcode = function() {
   }
   $('bCopy').onclick = copy;
   $('seg').onclick = function (e) { var m = e.target.getAttribute && e.target.getAttribute('data-m'); if (m && host) host.setMode(m); };
-  $('bStart').onclick = function () { Snd.unlock(); if (host && !host.start()) toast('Pong needs two phones'); };
+  $('bStart').onclick = function () { Snd.unlock(); if (host && !host.start()) toast('This game needs two phones'); };
   $('hostmenu').onclick = function () { if (host) host.toLobby(''); };
 
   var INFO = {
     pong: 'Two phones play at the ends. Phones in between are kickers: slide the bar to bend the ball as it passes through. First to 7.',
+    pins: 'Each phone has seven pins. Flick balls from your phone at the pins on the other phones. Balls bounce off each other, so you can block a shot. Last phone with a pin standing wins.',
     potato: 'Catch the ball with a finger, flick it to another phone. Whoever holds it at the boom is burned. Three burns and you are toast.'
   };
   function renderLobby(S) {
@@ -3315,8 +3537,8 @@ var qrcode = function() {
     });
     Array.prototype.forEach.call($('seg').children, function (b) { b.classList.toggle('on', b.getAttribute('data-m') === S.mode); });
     $('modeInfo').textContent = INFO[S.mode];
-    var bs = $('bStart'); bs.disabled = S.mode === 'pong' && n < 2;
-    bs.textContent = S.mode === 'pong' && n < 2 ? 'Waiting for a second phone' : 'Start ' + (S.mode === 'pong' ? 'Pong' : 'Hot potato') + ' with ' + n + ' phone' + (n > 1 ? 's' : '');
+    var bs = $('bStart'); var need2 = S.mode === 'pong' || S.mode === 'pins'; bs.disabled = need2 && n < 2;
+    bs.textContent = need2 && n < 2 ? 'Waiting for a second phone' : 'Start ' + ({ pong: 'Pong', potato: 'Hot potato', pins: 'Pins' }[S.mode]) + ' with ' + n + ' phone' + (n > 1 ? 's' : '');
     if (S.msg) toast(S.msg);
   }
 
@@ -3330,14 +3552,20 @@ var qrcode = function() {
   };
   $('bJoin').onclick = function () {
     Snd.unlock(); wake();
-    role = 'guest'; $('joinStatus').textContent = 'Connecting...'; $('bJoin').disabled = true;
+    role = 'guest'; $('joinStatus').textContent = 'Starting...'; $('bJoin').disabled = true;
     net = Net.join(code, {
+      onStage: function (k, t) { $('joinStatus').textContent = t; },
       onOpen: function (id) { myId = id; net.send({ type: 'hello', a: aspect() }); },
       onMsg: function (m) { client.onMsg(m); },
-      onClose: function () { toast('The table closed', 4000); role = null; $('bJoin').disabled = false; $('joinStatus').textContent = 'Tap to join again.'; show('join'); },
+      onClose: function () { toast('The table closed', 4000); role = null; $('bJoin').disabled = false; $('bJoin').textContent = 'Join again'; $('joinStatus').textContent = 'The table closed.'; show('join'); },
       onError: function (e) {
-        $('joinStatus').textContent = e.type === 'peer-unavailable' ? 'No table with that code. Check the code and that the host has started.' : 'Cannot connect (' + e.type + '). Same Wi-Fi? Internet is needed once.';
-        $('bJoin').disabled = false; role = null;
+        var msg;
+        if (e.type === 'peer-unavailable') msg = 'No table with that code. Check the letters, and that the host phone is still on the lobby screen.';
+        else if (e.stage === 'signal') msg = 'Cannot reach the matchmaking server. This phone needs internet once to join (turn off VPN or content blockers, or toggle Wi-Fi).';
+        else if (e.stage === 'link') msg = 'Found the table but the phones cannot open a direct link. Usually the phones are on different networks, or the Wi-Fi blocks phone-to-phone traffic (guest network, hotspot, client isolation).';
+        else msg = 'Connection failed (' + e.type + ').';
+        $('joinStatus').textContent = msg + ' [' + e.type + ' / ' + (e.stage || '?') + ']';
+        $('bJoin').disabled = false; $('bJoin').textContent = 'Try again'; role = null;
       }
     });
     clock = net.clock;
@@ -3356,7 +3584,7 @@ var qrcode = function() {
         $('waitName').textContent = V.NAMES[meP.col % 6] + ' • phone ' + (i + 1) + ' of ' + n;
         var L = S.players[i - 1], Rr = S.players[i + 1];
         $('waitPos').textContent = (L ? 'Right of ' + V.NAMES[L.col % 6] + '. ' : 'You are on the far left. ') + (Rr ? 'Left of ' + V.NAMES[Rr.col % 6] + '.' : 'You are on the far right.');
-        $('waitMode').textContent = 'Waiting for the host to start ' + (S.mode === 'pong' ? 'Pong' : 'Hot potato') + '...';
+        $('waitMode').textContent = 'Waiting for the host to start ' + ({ pong: 'Pong', potato: 'Hot potato', pins: 'Pins' }[S.mode]) + '...';
         show('wait');
         if (S.msg) toast(S.msg);
       }
